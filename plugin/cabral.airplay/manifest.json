@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "cabral.airplay",
+  "name": "AirPlay",
+  "version": "1.0.0",
+  "author": "cabral",
+  "description": "Transmite tela e som para receptores AirPlay: espelhar, estender ou só áudio",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "AirPlay",
+    "description": "Transmite tela e som para receptores AirPlay",
+    "category": "Network",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
