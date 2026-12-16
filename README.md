@@ -2,6 +2,11 @@
 
 Send your screen and sound from Omarchy to AirPlay receivers: Apple TV, Mac and TVs with AirPlay built in (Roku, Samsung, TCL, Hisense and others). It lives in the bar as a small AirPlay icon.
 
+<p>
+  <img src="docs/screenshots/panel.png" width="380" alt="AirPlay panel with a receiver and the three modes">
+  <img src="docs/screenshots/streaming.png" width="380" alt="AirPlay panel while extending to a TV">
+</p>
+
 Three modes:
 
 | Mode | What the receiver gets |
@@ -57,6 +62,11 @@ The icon turns bright while streaming. Press **Stop**, or right click the icon, 
 ### Pairing
 
 The first time you stream to a receiver, it shows a 4 digit code and the panel asks for it. Type the code on the keyboard and press Enter or **Pair**. If the code is wrong, the receiver shows a new one and the panel stays on the same screen, so just type the new one. After that the receiver is remembered.
+
+<p>
+  <img src="docs/screenshots/pairing.png" width="380" alt="Pairing screen with the code being typed">
+  <img src="docs/screenshots/wrong-code.png" width="380" alt="Pairing screen after a wrong code">
+</p>
 
 To make a receiver ask again, remove its entry from `~/.config/doubletake/credentials.json`.
 
@@ -147,6 +157,8 @@ Modes are `mirror`, `extend` and `audio`. The ID is the `id` that `airplay disco
 
 * **Stuttering**: put the computer and the receiver on the same Wi-Fi band, ideally 5 GHz. A laptop on 2.4 GHz with the TV on 5 GHz was the cause of every stutter during testing.
 * **Receiver stops answering**: some Roku TVs lock their AirPlay service after quick reconnects. The panel then says the receiver is not responding. Press Home on the TV remote, or turn the TV off and on.
+
+  <img src="docs/screenshots/not-responding.png" width="380" alt="Panel saying the receiver is not responding">
 * **"Runtime error in lua" in `monitor-workspaces.lua:336`**: a bug in Omarchy 4.6 that shows up when a screen is added or removed. It can leave the new screen on one of the laptop's workspaces, so `airplay` moves the receiver's screen to its own block right after creating it. The message itself comes from Omarchy and goes away on the next config reload.
 * **One stream at a time**: starting another receiver ends the current stream.
 * **No track info**: Audio only sends sound, not the song title or cover. For Spotify, Spotify Connect to the TV shows both and sounds better.
