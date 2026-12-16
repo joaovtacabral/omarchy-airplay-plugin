@@ -1,0 +1,11 @@
+#!/bin/bash
+# Usado só pelo doubletake (o airplay põe esta pasta no PATH dele): troca o
+# nome fixo "doubletake" da saída de som pelo nome do receptor.
+args=()
+for a in "$@"; do
+  if [[ -n $AIRPLAY_SINK_DESC && $a == sink_properties=* ]]; then
+    a=${a/device.description=doubletake/device.description=\"$AIRPLAY_SINK_DESC\"}
+  fi
+  args+=("$a")
+done
+exec /usr/bin/pactl "${args[@]}"
