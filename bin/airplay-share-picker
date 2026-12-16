@@ -1,0 +1,26 @@
+#!/bin/bash
+# Screen share picker for xdg-desktop-portal-hyprland.
+#
+# When `airplay` asks for an output (it writes the name to
+# $XDG_RUNTIME_DIR/airplay/picker), answer with that output right away, so
+# mirroring and extending never stop at a dialog. Any other screen share opens
+# the regular picker.
+sel="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/airplay/picker"
+if [[ -s $sel ]]; then
+  out=$(<"$sel")
+  rm -f "$sel"
+  echo "[SELECTION]/screen:$out"
+  exit 0
+fi
+
+fallback="${AIRPLAY_FALLBACK_PICKER:-}"
+if [[ -z $fallback ]]; then
+  for candidate in hyprland-preview-share-picker hyprland-share-picker; do
+    if command -v "$candidate" >/dev/null; then
+      fallback=$candidate
+      break
+    fi
+  done
+fi
+[[ -n $fallback ]] || exit 1
+exec "$fallback" "$@"
