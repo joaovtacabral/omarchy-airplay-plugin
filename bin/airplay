@@ -383,7 +383,7 @@ def start(target, dev_id, name, mode):
     base = dict(target=target, id=dev_id, name=name, mode=mode)
     write_state(state="connecting", **base)
     if not receiver_ready(target):
-        write_state(state="error", error="O receptor não responde. Tente de novo em alguns segundos.", **base)
+        write_state(state="error", errorKey="unreachable", error="receiver is not responding", **base)
         sys.exit(1)
     subprocess.run(["systemd-run", "--user", "--quiet", "--collect", f"--unit={UNIT}",
                     "-p", "KillMode=mixed", "-p", "TimeoutStopSec=8",

@@ -405,7 +405,7 @@ Panel {
         wrapMode: Text.WordWrap
         maximumLineCount: 3
         elide: Text.ElideRight
-        text: root.clean(root.status.error, 200)
+        text: root.status.errorKey ? strings.t("error." + root.clean(root.status.errorKey, 32)) : root.clean(root.status.error, 200)
         color: Commons.Color.urgent
         font.pixelSize: Style.font.bodySmall
       }

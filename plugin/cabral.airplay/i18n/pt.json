@@ -26,5 +26,6 @@
   "tooltip.idle": "AirPlay",
   "tooltip.streaming": "Transmitindo para %1 (%2)",
   "pair.wrong": "Código incorreto. O receptor mostrou um código novo, digite ele.",
-  "pair.checking": "Conferindo o código…"
+  "pair.checking": "Conferindo o código…",
+  "error.unreachable": "O receptor não responde. Tente de novo em alguns segundos."
 }
