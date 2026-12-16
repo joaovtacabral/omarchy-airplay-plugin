@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+"""Transmite tela e som do PC para receptores AirPlay, usando o doubletake.
+
+  airplay discover                         lista receptores da rede (JSON)
+  airplay start IP ID NOME MODO            MODO: mirror | extend | audio
+  airplay pin 1234                         envia o PIN mostrado no receptor
+  airplay stop                             encerra a transmissão
+  airplay status                           mostra o estado atual (JSON)
+
+A transmissão roda numa unidade do systemd do usuário (airplay-stream), então
+não cai quando a barra do Omarchy recarrega. O estado fica em
+$XDG_RUNTIME_DIR/airplay/state.json, que o widget da barra observa.
+"""
+import json
+import os
+import re
+import select
+import signal
+import subprocess
+import sys
+import time
+
+RUN = os.path.join(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"), "airplay")
+STATE = os.path.join(RUN, "state.json")
+PIN_FIFO = os.path.join(RUN, "pin")
+PICKER = os.path.join(RUN, "picker")
+LOG = os.path.join(RUN, "doubletake.log")
+UNIT = "airplay-stream"
+PORTS = "60000-60010"
+MODES = ("mirror", "extend", "audio")
+
+
+def write_state(**kw):
+    os.makedirs(RUN, exist_ok=True)
+    kw.setdefault("updated", int(time.time()))
+    with open(STATE, "w") as f:
+        json.dump(kw, f)
+
+
+def read_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"state": "idle"}
+
+
+def decode_avahi(s):
+    raw = re.sub(rb"\\(\d{3})", lambda m: bytes([int(m.group(1))]), s.encode())
+    raw = re.sub(rb"\\(.)", rb"\1", raw)
+    return raw.decode("utf-8", "replace")
+
+
+def discover():
+    try:
+        out = subprocess.run(["avahi-browse", "-rpt", "_airplay._tcp"],
+                             capture_output=True, text=True, timeout=8).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        out = ""
+    devices = {}
+    for line in out.splitlines():
+        p = line.split(";")
+        if len(p) < 10 or p[0] != "=":
+            continue
+        txt = dict(re.findall(r'"([^=" ]+)=([^"]*)"', ";".join(p[9:])))
+        dev_id = txt.get("deviceid") or p[3]
+        d = devices.setdefault(dev_id, {
+            "id": dev_id, "name": decode_avahi(p[3])[:60],
+            "model": txt.get("model", "")[:40], "maker": txt.get("manufacturer", txt.get("integrator", ""))[:40],
+            "address": "",
+        })
+        if p[2] == "IPv4" or not d["address"]:
+            d["address"] = p[7]
+    print(json.dumps(sorted(devices.values(), key=lambda d: d["name"].lower())))
+
+
+def output_name(name):
+    """Nome da tela virtual do modo estender, tirado do nome do receptor:
+    "Cabral's TV" vira Cabral-s-TV. Cada receptor guarda a própria escala no
+    painel de monitores, que lembra as escolhas pelo nome da tela."""
+    import unicodedata
+    ascii_name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
+    slug = "-".join(re.findall(r"[A-Za-z0-9]+", ascii_name))[:32].strip("-")
+    taken = {m["name"] for m in hypr_monitors()}
+    if not slug or (slug in taken):
+        slug = "AirPlay-" + slug if slug else "AirPlay"
+    return slug
+
+
+def pactl(*args):
+    return subprocess.run(["pactl", *args], capture_output=True, text=True).stdout.strip()
+
+
+def route_audio_to(sink):
+    """Faz do sink a saída padrão e leva pra ele o que já está tocando."""
+    pactl("set-default-sink", sink)
+    for line in pactl("list", "short", "sink-inputs").splitlines():
+        pactl("move-sink-input", line.split("\t")[0], sink)
+
+
+def chosen_sink():
+    """A saída escolhida pelo usuário, mesmo que já tenha sumido (o pactl só
+    mostraria a que o PipeWire pôs no lugar)."""
+    out = subprocess.run(["pw-metadata", "0", "default.configured.audio.sink"],
+                         capture_output=True, text=True).stdout
+    m = re.search(r'"name":\s*"([^"]+)"', out)
+    return m.group(1) if m else pactl("get-default-sink")
+
+
+def keep_pc_only(pid):
+    """Com outra saída escolhida no Omarchy, o doubletake passa a copiar essa
+    saída pro receptor, e o som toca nos dois. Aqui a captura dele é posta na
+    saída própria (vazia), então o receptor fica mudo e o som só no PC."""
+    if "doubletake" in chosen_sink():
+        return
+    try:
+        outs = json.loads(pactl("-f", "json", "list", "source-outputs") or "[]")
+    except ValueError:
+        return
+    monitor = ""
+    for line in pactl("list", "short", "sources").splitlines():
+        parts = line.split("\t")
+        if len(parts) > 1 and parts[1] == "doubletake.monitor":
+            monitor = parts[0]
+    if not monitor:
+        return
+    for o in outs:
+        props = o.get("properties", {})
+        if str(props.get("application.process.id")) == str(pid) and str(o.get("source")) != monitor:
+            pactl("move-source-output", str(o["index"]), "doubletake.monitor")
+
+
+def doubletake_sink():
+    for _ in range(30):
+        for line in pactl("list", "short", "sinks").splitlines():
+            parts = line.split("\t")
+            if len(parts) > 1 and "doubletake" in parts[1]:
+                return parts[1]
+        time.sleep(0.2)
+    return ""
+
+
+def hypr_monitors():
+    out = subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True, text=True).stdout
+    return json.loads(out or "[]")
+
+
+def forget_screen_choice(dev_id):
+    """O doubletake guarda a tela escolhida junto do pareamento. Sem apagar,
+    o modo estender reaproveitaria a tela do notebook."""
+    path = os.path.expanduser("~/.config/doubletake/credentials.json")
+    try:
+        with open(path) as f:
+            creds = json.load(f)
+    except (OSError, ValueError):
+        return
+    if isinstance(creds.get(dev_id), dict) and creds[dev_id].pop("restore_token", None) is not None:
+        tmp = path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(creds, f, indent=2)
+        os.replace(tmp, path)
+
+
+def run(target, dev_id, name, mode):
+    os.makedirs(RUN, exist_ok=True)
+    for path in (PIN_FIFO,):
+        if os.path.exists(path):
+            os.unlink(path)
+    os.mkfifo(PIN_FIFO, 0o600)
+    base = dict(target=target, id=dev_id, name=name, mode=mode)
+    write_state(state="connecting", **base)
+
+    forget_screen_choice(dev_id)
+    created = False
+    headless = ""
+    prev_sink = [""]
+    last_check = [0.0]
+    args = ["doubletake", "-target", target, "-port-range", PORTS]
+    if dev_id:
+        args += ["-device-id", dev_id]
+
+    # Saída de som própria do doubletake: aparece como mais uma saída no
+    # Omarchy. Começa escolhida (som só no receptor); trocando pra caixa do
+    # PC no painel de áudio, o som fica só no PC.
+    args += ["-audio-source", "output"]
+    if mode == "audio":
+        args += ["-no-video"]
+    else:
+        if mode == "extend":
+            headless = output_name(name)
+            subprocess.run(["hyprctl", "output", "create", "headless", headless], capture_output=True)
+            created = True
+            focused = next((m["name"] for m in hypr_monitors() if m.get("focused")), "")
+            for _ in range(20):
+                if any(m["name"] == headless for m in hypr_monitors()):
+                    break
+                time.sleep(0.1)
+            # O monitor-workspaces.lua do Omarchy 4.6 falha numa tela nova
+            # (set_workspace na linha 336) e ela fica com uma área do notebook.
+            # Põe a tela no bloco de áreas dela e devolve o foco.
+            time.sleep(0.5)
+            subprocess.run(["hyprctl", "dispatch", f'o.workspaces.focus(1, "{headless}")'], capture_output=True)
+            if focused:
+                subprocess.run(["hyprctl", "dispatch", f'hl.dsp.focus({{ monitor = "{focused}" }})'], capture_output=True)
+            output = headless
+        else:
+            mons = hypr_monitors()
+            focused = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
+            output = focused["name"] if focused else ""
+        mon = next((m for m in hypr_monitors() if m["name"] == output), None)
+        if mon:
+            args += ["-resolution", f'{mon["width"]}x{mon["height"]}', "-fps", "60"]
+        with open(PICKER, "w") as f:
+            f.write(output)
+
+    # A saída de som leva o nome do receptor em vez de "doubletake" (ver
+    # ~/.local/share/airplay/bin/pactl, que o doubletake chama pelo PATH).
+    env = dict(os.environ)
+    env["PATH"] = os.path.expanduser("~/.local/share/airplay/bin") + ":" + env.get("PATH", "")
+    env["AIRPLAY_SINK_DESC"] = re.sub(r"[\"'\\\x00-\x1f]", "", name).strip()[:60] or "AirPlay"
+    # Só áudio não sabe parear: com um receptor novo, pareia antes com vídeo
+    # sintético (nada da tela do PC aparece) e depois conecta o áudio.
+    pairing_only = [mode == "audio" and not is_paired(dev_id)]
+    pair_args = ["doubletake", "-target", target, "-port-range", PORTS, "-test", "-no-audio"]
+    if dev_id:
+        pair_args += ["-device-id", dev_id]
+
+    def launch():
+        cmd = pair_args if pairing_only[0] else args
+        return subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, bufsize=0, env=env)
+
+    procs = [launch()]
+
+    def cleanup(*_):
+        proc = procs[0]
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        finish(None)
+
+    last_error = [""]
+
+    def finish(code):
+        if prev_sink[0] and "doubletake" in chosen_sink():
+            route_audio_to(prev_sink[0])
+        if created:
+            subprocess.run(["hyprctl", "output", "remove", headless], capture_output=True)
+        for path in (PIN_FIFO, PICKER):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        if code not in (None, 0) and last_error[0]:
+            write_state(state="error", error=last_error[0], **base)
+        else:
+            write_state(state="idle", **base)
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, cleanup)
+    signal.signal(signal.SIGINT, cleanup)
+
+    fifo = os.open(PIN_FIFO, os.O_RDONLY | os.O_NONBLOCK)
+    keep = os.open(PIN_FIFO, os.O_WRONLY | os.O_NONBLOCK)  # mantém o FIFO aberto
+    buf = b""
+    log = open(LOG, "wb", buffering=0)
+    wrong_pin = [False]
+    switch_to_real = [False]
+    retries = 0
+    proc = procs[0]
+    while True:
+        r, _, _ = select.select([proc.stdout, fifo], [], [], 1.0)
+        eof = False
+        if proc.stdout in r:
+            chunk = os.read(proc.stdout.fileno(), 4096)
+            if not chunk:
+                eof = True
+                if b"pairing failed" in buf:
+                    wrong_pin[0] = True
+            log.write(chunk)
+            buf += chunk
+            if b"Enter the PIN" in buf:
+                buf = buf.split(b"Enter the PIN", 1)[1].split(b":", 1)[-1]
+                if wrong_pin[0]:
+                    write_state(state="pin", pinError="wrong", **base)
+                else:
+                    write_state(state="pin", **base)
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                text = line.decode("utf-8", "replace")
+                if pairing_only[0] and "pairing complete" in text:
+                    pairing_only[0] = False
+                    switch_to_real[0] = True
+                    proc.terminate()
+                    continue
+                if any(k in text for k in ("mirror session ready", "audio capture started", "streaming audio to")):
+                    if read_state().get("state") != "streaming":
+                        if not prev_sink[0]:
+                            sink = doubletake_sink()
+                            if sink:
+                                prev_sink[0] = pactl("get-default-sink")
+                                route_audio_to(sink)
+                        write_state(state="streaming", since=int(time.time()), **base)
+                    try:
+                        os.unlink(PICKER)
+                    except OSError:
+                        pass
+                elif re.search(r"error|failed|refused|unsupported", text, re.I) and "FairPlay SAP unsupported" not in text:
+                    last_error[0] = re.sub(r"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d ", "", text).strip()[:200]
+                    if "pairing failed" in text:
+                        wrong_pin[0] = True
+        if fifo in r:
+            data = os.read(fifo, 64).decode(errors="ignore")
+            pin = re.sub(r"\D", "", data)[:8]
+            if pin:
+                write_state(state="pin", checking=True, **base)
+                wrong_pin[0] = False
+                proc.stdin.write((pin + "\n").encode())
+                proc.stdin.flush()
+        if eof or (proc.poll() is not None and not r):
+            proc.wait()
+            if switch_to_real[0]:
+                switch_to_real[0] = False
+                write_state(state="connecting", **base)
+                time.sleep(3)
+                receiver_ready(target)
+                buf = b""
+                proc = procs[0] = launch()
+                continue
+            # PIN errado: o doubletake desiste. Conecta de novo (o receptor
+            # mostra outro código) e o painel continua na tela do PIN.
+            if wrong_pin[0] and retries < 5:
+                retries += 1
+                write_state(state="pin", pinError="wrong", **base)
+                time.sleep(2)
+                buf = b""
+                proc = procs[0] = launch()
+                continue
+            break
+        if prev_sink[0] and time.time() - last_check[0] >= 1:
+            last_check[0] = time.time()
+            keep_pc_only(proc.pid)
+    finish(proc.wait())
+
+
+def is_paired(dev_id):
+    try:
+        with open(os.path.expanduser("~/.config/doubletake/credentials.json")) as f:
+            return isinstance(json.load(f).get(dev_id), dict)
+    except (OSError, ValueError):
+        return False
+
+
+def receiver_ready(target, wait=15):
+    """Espera o serviço AirPlay do receptor responder. Conectar enquanto ele
+    ainda encerra a sessão anterior deixa alguns receptores (Roku) travados."""
+    import urllib.request
+    host = f"[{target}]" if ":" in target else target
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        try:
+            urllib.request.urlopen(f"http://{host}:7000/info", timeout=3).read(1)
+            return True
+        except Exception as e:
+            if getattr(e, "code", None):  # respondeu, mesmo que com erro HTTP
+                return True
+        time.sleep(1)
+    return False
+
+
+def start(target, dev_id, name, mode):
+    if mode not in MODES or not re.fullmatch(r"[0-9a-fA-F:.]+", target):
+        sys.exit("uso: airplay start IP ID NOME mirror|extend|audio")
+    was_running = subprocess.run(["systemctl", "--user", "is-active", "--quiet", UNIT]).returncode == 0
+    subprocess.run(["systemctl", "--user", "stop", UNIT], capture_output=True)
+    subprocess.run(["systemctl", "--user", "reset-failed", UNIT], capture_output=True)
+    if was_running:
+        time.sleep(3)  # o receptor precisa encerrar a sessão anterior
+    base = dict(target=target, id=dev_id, name=name, mode=mode)
+    write_state(state="connecting", **base)
+    if not receiver_ready(target):
+        write_state(state="error", error="O receptor não responde. Tente de novo em alguns segundos.", **base)
+        sys.exit(1)
+    subprocess.run(["systemd-run", "--user", "--quiet", "--collect", f"--unit={UNIT}",
+                    "-p", "KillMode=mixed", "-p", "TimeoutStopSec=8",
+                    sys.executable, os.path.abspath(__file__), "run", target, dev_id, name, mode],
+                   check=True)
+
+
+def main():
+    a = sys.argv[1:]
+    cmd = a[0] if a else ""
+    if cmd == "discover":
+        discover()
+    elif cmd == "start" and len(a) == 5:
+        start(*a[1:])
+    elif cmd == "run" and len(a) == 5:
+        run(*a[1:])
+    elif cmd == "pin" and len(a) == 2:
+        pin = re.sub(r"\D", "", a[1])[:8]
+        fd = os.open(PIN_FIFO, os.O_WRONLY | os.O_NONBLOCK)
+        os.write(fd, (pin + "\n").encode())
+        os.close(fd)
+    elif cmd == "stop":
+        subprocess.run(["systemctl", "--user", "stop", UNIT], capture_output=True)
+        st = read_state()
+        if st.get("state") not in ("idle", "error"):
+            st["state"] = "idle"
+            write_state(**{k: v for k, v in st.items() if k != "updated"})
+    elif cmd == "status":
+        print(json.dumps(read_state()))
+    else:
+        print(__doc__.strip())
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
